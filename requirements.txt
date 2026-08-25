@@ -1,3 +1,2 @@
-# Optional — only required if you want LLM-backed extraction (--mode llm/auto with a key set).
-# The script runs with zero dependencies in rule-based fallback mode.
 anthropic>=0.40.0
+python-dotenv>=1.0.0

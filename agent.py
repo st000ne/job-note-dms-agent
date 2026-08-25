@@ -3,29 +3,32 @@
 agent.py — Job-note-to-DMS mapping agent
 
 Takes a technician's informal job note and maps its concrete claims onto the
-structured fields of a target Dealer Management System (DMS) schema.
+structured fields of a target Dealer Management System (DMS) schema, using
+Claude to do the extraction and mapping.
 
-Two extraction modes:
-  * LLM mode    — uses the Anthropic API (Claude) to read the note and
-                   reason about which target-schema field each claim maps
-                   to. Used automatically if ANTHROPIC_API_KEY is set.
-  * Fallback     — a small deterministic keyword/heuristic matcher that
-                   runs with no API key and no internet access, so this
-                   script is runnable out of the box. Clearly labeled as
-                   a simplified stand-in for the real thing in output.
+Every mapping is *grounded*: the agent only ever reports a field that
+literally exists in the target DMS schema. The model's proposed (code,
+field_name) pair is checked against the real schema after every call — if it
+doesn't match exactly, the claim is rejected and routed to human review
+instead of being shown as mapped. Anything the model isn't confident about
+(vague phrasing, slang, no corresponding field) is also routed to review
+rather than force-mapped.
 
-In both modes, every mapping is *grounded*: the agent only ever reports a
-field that literally exists in the target DMS schema (checked by exact
-code+name match after the LLM responds, or by construction in fallback
-mode). Anything the extractor isn't confident about is routed to a
-"needs human review" bucket instead of being force-mapped.
+Requires an Anthropic API key. Set it either as a real environment variable
+or in a local .env file (see .env.example) — this script loads .env
+automatically via python-dotenv.
 
 Usage:
     python agent.py                          # clean note -> all 3 DMS systems
     python agent.py --note ambiguous         # note with an unmappable claim
+    python agent.py --note all               # both notes -> all 3 DMS systems
     python agent.py --dms keyloop            # map to a single DMS system
     python agent.py --note ambiguous --dms reynolds
-    python agent.py --mode rules             # force the offline fallback
+    python agent.py --json                   # also dump raw JSON report(s)
+
+Uses claude-haiku-4-5-20251001 by default (override with --model or the
+CLAUDE_MODEL env var) — this is a structured extraction/classification task,
+not one that needs a larger model's reasoning depth.
 """
 
 import argparse
@@ -34,11 +37,15 @@ import os
 import re
 import sys
 import textwrap
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from typing import Optional
+
+from dotenv import load_dotenv
 
 from dms_schemas import DMS_SCHEMAS, get_schema
 from job_notes import JOB_NOTES
+
+load_dotenv()  # pulls ANTHROPIC_API_KEY from a local .env file, if present
 
 
 # --------------------------------------------------------------------------- #
@@ -47,27 +54,13 @@ from job_notes import JOB_NOTES
 
 @dataclass
 class Claim:
-    raw_text: str                      # the part of the note this came from
-    status: str                        # "performed" | "not_performed" | "ambiguous"
+    raw_text: str                        # the part of the note this came from
+    status: str                          # "performed" | "not_performed" | "ambiguous"
     dms_code: Optional[str] = None
     dms_field_name: Optional[str] = None
     rationale: str = ""
     review_reason: Optional[str] = None  # set only when status == "ambiguous"
                                           # or when a claim can't be grounded
-
-
-# --------------------------------------------------------------------------- #
-# Mode selection
-# --------------------------------------------------------------------------- #
-
-def anthropic_available() -> bool:
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        return False
-    try:
-        import anthropic  # noqa: F401
-        return True
-    except ImportError:
-        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -179,136 +172,10 @@ def call_llm(note_text: str, schema: dict, model: str) -> list[Claim]:
 
 
 # --------------------------------------------------------------------------- #
-# Offline rule-based fallback (no API key / no network required)
-# --------------------------------------------------------------------------- #
-
-# Index-aligned with DMS_SCHEMAS[*]["fields"]:
-#   0 front pad replace | 1 front rotor inspect-only | 2 front rotor replace
-#   3 rear pad replace  | 4 brake fluid flush         | 5 oil/filter service
-#   6 4-wheel alignment | 7 cabin air filter replace
-
-UNCERTAIN_WORDS = ["might", "keep an eye", "not sure", "unsure", "maybe",
-                    "possibly", "unclear", "felt a little off", "felt off", "seemed off"]
-NEGATIVE_WORDS = ["fine", "left it", "left alone", "no need", "not needed",
-                   "didn't", "did not", "wasn't needed", "was fine", "ok so", "okay"]
-POSITIVE_WORDS = ["shot", "toast", "did ", "swapped", "replaced", "changed",
-                   "new ", "installed", "topped off", "did the"]
-
-
-def _clause_status(clause: str) -> tuple[str, str]:
-    """Return (status, matched_word) for a clause of text."""
-    for w in UNCERTAIN_WORDS:
-        if w in clause:
-            return "ambiguous", w
-    for w in NEGATIVE_WORDS:
-        if w in clause:
-            return "not_performed", w
-    for w in POSITIVE_WORDS:
-        if w in clause:
-            return "performed", w
-    return "ambiguous", ""
-
-
-def rule_based_extract(note_text: str, schema: dict) -> list[Claim]:
-    fields = schema["fields"]
-    text = note_text.lower()
-    sentences = [s.strip() for s in re.split(r"[.\n]", text) if s.strip()]
-    claims: list[Claim] = []
-    handled_spans = set()
-
-    for sentence in sentences:
-        clauses = [c.strip() for c in sentence.split(",") if c.strip()]
-        sentence_has_rear = "rear" in sentence or re.search(r"\brr\b", sentence)
-
-        # --- brake pads ---
-        if "pad" in sentence:
-            for clause in clauses:
-                if "pad" in clause:
-                    status, _ = _clause_status(clause)
-                    idx = 3 if sentence_has_rear else 0
-                    f = fields[idx]
-                    if status == "performed":
-                        claims.append(Claim(clause, "performed", f["code"], f["field_name"],
-                                             rationale=f"Note states pads were replaced; maps to '{f['field_name']}'."))
-                    elif status == "not_performed":
-                        claims.append(Claim(clause, "not_performed", None, None,
-                                             rationale="Note indicates pad work was not performed.",
-                                             review_reason=None))
-                    else:
-                        claims.append(Claim(clause, "ambiguous", None, None,
-                                             rationale="Pad-related clause but wording is not clearly done/not-done.",
-                                             review_reason="Ambiguous phrasing around brake pads — confirm with technician before logging."))
-                    handled_spans.add(clause)
-
-        # --- rotor / disc ---
-        if "rotor" in sentence or "disc" in sentence:
-            for clause in clauses:
-                if "rotor" in clause or "disc" in clause:
-                    status, matched = _clause_status(clause)
-                    if status == "ambiguous":
-                        claims.append(Claim(clause, "ambiguous", None, None,
-                                             rationale="Rotor condition described in uncertain/slang terms, not a clear pass/fail.",
-                                             review_reason="Cannot tell if this is 'inspect only - OK' or 'needs follow-up/replace' — flag for tech confirmation before choosing between inspect vs. replace fields."))
-                    elif status == "not_performed":
-                        # The inspection itself WAS performed (finding: OK, no replacement
-                        # needed) — that labor still belongs in the DMS, so this is a
-                        # "performed" entry against the inspect-only field, not a skipped item.
-                        f = fields[1]  # inspect-only field (this demo catalog only models "front")
-                        claims.append(Claim(clause, "performed", f["code"], f["field_name"],
-                                             rationale=f"Rotor was inspected and found acceptable (no replacement needed); maps to '{f['field_name']}'."))
-                    elif status == "performed":
-                        f = fields[2]
-                        claims.append(Claim(clause, "performed", f["code"], f["field_name"],
-                                             rationale=f"Rotor replacement stated; maps to '{f['field_name']}'."))
-                    handled_spans.add(clause)
-
-        # --- oil ---
-        if "oil" in sentence:
-            for clause in clauses:
-                if "oil" in clause:
-                    f = fields[5]
-                    claims.append(Claim(clause, "performed", f["code"], f["field_name"],
-                                         rationale=f"Oil/filter work stated as done; maps to '{f['field_name']}'."))
-                    handled_spans.add(clause)
-
-        # --- alignment ---
-        if "alignment" in sentence or "align" in sentence:
-            for clause in clauses:
-                if "align" in clause:
-                    f = fields[6]
-                    claims.append(Claim(clause, "performed", f["code"], f["field_name"],
-                                         rationale=f"Alignment work stated; maps to '{f['field_name']}'."))
-                    handled_spans.add(clause)
-
-        # --- cabin filter ---
-        if "cabin" in sentence:
-            for clause in clauses:
-                if "cabin" in clause:
-                    f = fields[7]
-                    claims.append(Claim(clause, "performed", f["code"], f["field_name"],
-                                         rationale=f"Cabin filter work stated; maps to '{f['field_name']}'."))
-                    handled_spans.add(clause)
-
-        # --- anything else that sounds like a service mention but wasn't handled ---
-        # crude heuristic: clause mentions "service", "diff", "fluid" etc. with no field hit
-        for clause in clauses:
-            if clause in handled_spans:
-                continue
-            if re.search(r"\b(diff|differential|service|fluid|noise|belt|hose)\b", clause) and \
-               not any(k in clause for k in ["pad", "rotor", "disc", "oil", "align", "cabin"]):
-                claims.append(Claim(clause, "ambiguous", None, None,
-                                     rationale="Clause references a service action with no unambiguous match in the target field catalog.",
-                                     review_reason="No corresponding field exists in this DMS catalog for this item (e.g., which differential, which service type) — needs human classification before entry."))
-                handled_spans.add(clause)
-
-    return claims
-
-
-# --------------------------------------------------------------------------- #
 # Reporting
 # --------------------------------------------------------------------------- #
 
-def build_report(note_label: str, note_text: str, schema_key: str, claims: list[Claim], mode: str) -> dict:
+def build_report(note_label: str, note_text: str, schema_key: str, claims: list[Claim], model: str) -> dict:
     schema = get_schema(schema_key)
     mapped = [c for c in claims if c.status == "performed" and c.dms_code]
     not_performed = [c for c in claims if c.status == "not_performed"]
@@ -318,7 +185,7 @@ def build_report(note_label: str, note_text: str, schema_key: str, claims: list[
         "note_label": note_label,
         "note_text": note_text,
         "target_dms": schema["display_name"],
-        "extraction_mode": mode,
+        "model": model,
         "mapped_entries": [asdict(c) for c in mapped],
         "explicitly_not_performed": [asdict(c) for c in not_performed],
         "flagged_for_human_review": [asdict(c) for c in review],
@@ -330,7 +197,7 @@ def print_report(report: dict) -> None:
     print(bar)
     print(f"NOTE: {report['note_label']}")
     print(f'  "{report["note_text"]}"')
-    print(f"TARGET DMS: {report['target_dms']}   |   extraction mode: {report['extraction_mode']}")
+    print(f"TARGET DMS: {report['target_dms']}   |   model: {report['model']}")
     print(bar)
 
     print(f"\n✅ MAPPED TO DMS ({len(report['mapped_entries'])})")
@@ -361,54 +228,51 @@ def print_report(report: dict) -> None:
 # Main
 # --------------------------------------------------------------------------- #
 
-def run(note_key: str, dms_key: str, mode: str, model: str) -> list[dict]:
-    note = JOB_NOTES[note_key]
-    use_llm = (mode == "llm") or (mode == "auto" and anthropic_available())
-
+def run(note_key: str, dms_key: str, model: str) -> list[dict]:
+    note_keys = list(JOB_NOTES.keys()) if note_key == "all" else [note_key]
     targets = list(DMS_SCHEMAS.keys()) if dms_key == "all" else [dms_key]
-    reports = []
-    for tkey in targets:
-        schema = get_schema(tkey)
-        if use_llm:
-            try:
-                claims = call_llm(note["text"], schema, model)
-                effective_mode = f"Claude ({model})"
-            except Exception as e:
-                print(f"[warn] LLM extraction failed ({e}); falling back to rule-based mode.\n",
-                      file=sys.stderr)
-                claims = rule_based_extract(note["text"], schema)
-                effective_mode = "rule-based fallback (LLM call failed)"
-        else:
-            claims = rule_based_extract(note["text"], schema)
-            effective_mode = "rule-based fallback (no ANTHROPIC_API_KEY set)"
 
-        report = build_report(note["label"], note["text"], tkey, claims, effective_mode)
-        reports.append(report)
-        print_report(report)
+    reports = []
+    for nkey in note_keys:
+        note = JOB_NOTES[nkey]
+        for tkey in targets:
+            schema = get_schema(tkey)
+            claims = call_llm(note["text"], schema, model)
+            report = build_report(note["label"], note["text"], tkey, claims, model)
+            reports.append(report)
+            print_report(report)
 
     return reports
 
 
 def main():
     parser = argparse.ArgumentParser(description="Map a technician job note onto a DMS schema.")
-    parser.add_argument("--note", choices=list(JOB_NOTES.keys()), default="clean",
-                         help="Which mock job note to run (default: clean)")
+    parser.add_argument("--note", choices=list(JOB_NOTES.keys()) + ["all"], default="clean",
+                         help="Which mock job note to run, or 'all' to run every note (default: clean)")
     parser.add_argument("--dms", choices=list(DMS_SCHEMAS.keys()) + ["all"], default="all",
                          help="Target DMS system, or 'all' to compare across systems (default: all)")
-    parser.add_argument("--mode", choices=["auto", "llm", "rules"], default="auto",
-                         help="Extraction mode: auto (use Claude if key present, else rules), "
-                              "llm (require Claude), rules (force offline fallback)")
-    parser.add_argument("--model", default=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5"),
-                         help="Anthropic model to use in llm/auto mode")
+    parser.add_argument("--model", default=os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001"),
+                         help="Anthropic model to use (default: claude-haiku-4-5-20251001 — cheap and "
+                              "plenty for structured extraction; bump to a larger model if you see "
+                              "mapping quality issues)")
     parser.add_argument("--json", action="store_true", help="Also print raw JSON report(s)")
     args = parser.parse_args()
 
-    if args.mode == "llm" and not anthropic_available():
-        print("ERROR: --mode llm requires ANTHROPIC_API_KEY to be set and the "
-              "`anthropic` package installed (pip install anthropic).", file=sys.stderr)
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        print(
+            "ERROR: ANTHROPIC_API_KEY is not set.\n"
+            "Set it as an environment variable, or create a .env file in this\n"
+            "directory (see .env.example) with:\n\n"
+            "    ANTHROPIC_API_KEY=sk-ant-...\n",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    reports = run(args.note, args.dms, args.mode, args.model)
+    try:
+        reports = run(args.note, args.dms, args.model)
+    except Exception as e:
+        print(f"ERROR: extraction failed — {e}", file=sys.stderr)
+        sys.exit(1)
 
     if args.json:
         print("\nRAW JSON:")
